@@ -175,7 +175,7 @@ Rules worth knowing:
   an hour. A photo replaced or removed, and every photo of what is deleted, is deleted from S3.
 - Deleting a house deletes its costs, installments, timeline, photos, partners' links and pending
   invites first, so no orphan is left behind.
-- DynamoDB, one table: `PK = OWNER#<user>`, `SK = HOUSE#<id>`, `EXP#<house id>#<id>`,
+- DynamoDB, one table, **one attribute per field** (no JSON blob; an `entity` attribute says what the item is): `PK = OWNER#<user>`, `SK = HOUSE#<id>`, `EXP#<house id>#<id>`,
   `INST#<house id>#<id>`, `TL#<house id>#<id>` (timeline) or `LINK#<house id>` (a partner's link to the owner's house, which stays in
   the owner's partition); `PK = PHONE#<phone>`, `SK = INVITE#<id>` for the invites waiting. A payment
   plan is written with `BatchWriteItem`, 25 items per call.
@@ -195,14 +195,14 @@ DynamoDB. It only listens on 127.0.0.1.
 
 ## Deploy
 
-Everything goes through GitHub Actions, with no terminal: a push runs every test (Python, the site's type-check and build, and the
+Everything goes through GitHub Actions, with no terminal: a pull request runs every test, and a merge into `main` runs them again before deploying (Python, the site's type-check and build, and the
 browser test), then Terraform creates or updates all of AWS (Lambdas, API, Cognito, table, site),
 then the site is published. Two environments, each in its own AWS account:
 
 | Environment | Deploys when |
 |---|---|
-| `dev` | every push to the `dev` branch |
-| `prod` | every push to `main` (a merged PR); also by hand: Actions → *Deploy production* → *Run workflow*, typing `producao` |
+| `dev` | every merge into `main` (a pull request from `dev`) |
+| `prod` | by hand only: Actions → *Deploy production* → *Run workflow*, on `main`, typing `producao` |
 
 ```
 push ──► tests (CI) ──► terraform plan ──► check the plan ──► terraform apply ──► publish the site
@@ -219,7 +219,10 @@ table** (every login and all the data): that stops it before anything is applied
 2. **On GitHub** (Settings → Environments), create `dev` and `producao`, each with:
    - secrets `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
    - variables `AWS_ACCOUNT_ID` (the deploy stops if the key is from another account) and `AWS_REGION`
-3. **First deploy:** create the `dev` branch. The site's address shows up in the Actions run summary.
+3. **Branches:** work in a branch made from `dev`, merged into `dev` by a pull request; `main` only takes
+   pull requests from `dev` (the *Branch flow* check). Import [`docs/main-ruleset.json`](docs/main-ruleset.json)
+   (Settings → Rules → Rulesets → Import) to block direct pushes to `main` and require the checks.
+   **First deploy:** merge `dev` into `main`. The site's address shows up in the Actions run summary.
 4. Recommended for `producao`: *Required reviewers* (you approve each deploy) and *Deployment
    branches* = only `main`.
 
