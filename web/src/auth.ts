@@ -1,4 +1,4 @@
-// Cognito login straight through its public API (no library). Tokens live only in the tab's session.
+// Cognito login straight through its public API (no library). Tokens persist in localStorage (installed PWA stays signed in); the refresh token renews them.
 // CONFIG.skipLogin is only ever set by local/server.py: no login, the local server answers as one user.
 import { CONFIG } from "./config";
 
@@ -37,13 +37,13 @@ function store(result: AuthResult, previous: Partial<Tokens> = {}) {
   const t: Tokens = { ...previous, idToken: result.IdToken, accessToken: result.AccessToken,
     expiresAt: Date.now() + result.ExpiresIn * 1000 };
   if (result.RefreshToken) t.refresh = result.RefreshToken;
-  try { sessionStorage.setItem(STORAGE_KEY, JSON.stringify(t)); } catch { /* private mode: memory only */ }
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(t)); } catch { /* private mode: memory only */ }
   cached = t;
 }
 
 function load(): Tokens | null {
   if (cached) return cached;
-  try { cached = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null"); } catch { cached = null; }
+  try { cached = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"); } catch { cached = null; }
   return cached;
 }
 
@@ -74,7 +74,7 @@ export const isSignedIn = () => Boolean(CONFIG.skipLogin || load()?.idToken);
 
 export function signOut() {
   cached = null;
-  try { sessionStorage.removeItem(STORAGE_KEY); } catch { /* no storage */ }
+  try { localStorage.removeItem(STORAGE_KEY); } catch { /* no storage */ }
 }
 
 /** A valid token for the API. Refreshes it automatically when less than 1 minute is left. */
@@ -89,8 +89,9 @@ export async function token(): Promise<string | null> {
       AuthParameters: { REFRESH_TOKEN: t.refresh } });
     store(r.AuthenticationResult, t);
     return load()!.idToken;
-  } catch {
-    signOut();
+  } catch (e) {
+    // Offline / network blip: keep the session so the next try can refresh. Only a Cognito rejection ends it.
+    if (!(e instanceof TypeError)) signOut();
     return null;
   }
 }
