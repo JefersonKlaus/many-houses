@@ -1,0 +1,54 @@
+# Empties the DynamoDB table of an environment (the logins in Cognito are kept). Needed once, when the item
+# format changes and the data is inserted again. Actions → Clear data → Run workflow.
+name: Clear data
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment whose table is emptied"
+        required: true
+        type: choice
+        options: [dev, producao] # names of the GitHub Environments
+      confirm:
+        description: 'Type "apagar" to confirm'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  clear:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    env:
+      ENVIRONMENT: ${{ inputs.environment }}
+      CONFIRM: ${{ inputs.confirm }} # through variables: typed text is never pasted into the shell
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Delete every item
+        run: |
+          if [ "$CONFIRM" != "apagar" ]; then
+            echo '::error::Wrong confirmation: type exactly "apagar".'
+            exit 1
+          fi
+          TF_ENVIRONMENT="dev"
+          [ "$ENVIRONMENT" = "producao" ] && TF_ENVIRONMENT="prod"
+          TABLE="many-houses-${TF_ENVIRONMENT}-data"
+          aws dynamodb scan --table-name "$TABLE" --projection-expression "PK,SK" --output json \
+            | jq -c '.Items[]' > keys.jsonl
+          COUNT="$(wc -l < keys.jsonl)"
+          # 25 deletes per BatchWriteItem call
+          split -l 25 keys.jsonl chunk_
+          for f in chunk_*; do
+            [ -e "$f" ] || break
+            jq -cs --arg t "$TABLE" '{($t): map({DeleteRequest: {Key: .}})}' "$f" > request.json
+            aws dynamodb batch-write-item --request-items file://request.json > /dev/null
+          done
+          echo "Deleted $COUNT items from \`$TABLE\` ($ENVIRONMENT)." >> "$GITHUB_STEP_SUMMARY"

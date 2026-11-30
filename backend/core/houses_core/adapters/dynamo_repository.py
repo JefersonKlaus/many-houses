@@ -6,13 +6,15 @@ PK = OWNER#<owner>   SK = HOUSE#<house id> | EXP#<house id>#<expense id> | INST#
                      | PROFILE  (the user's settings)
 PK = PHONE#<phone>   SK = INVITE#<invite id>  (an invite waiting for whoever logs in with that phone)
 
-The item stores the whole object as JSON in the `data` attribute. One house's costs are one query
+Each field of the object is its own attribute, in DynamoDB's own types (a string is S, a whole number
+is N, a percentage is N too, a flag is BOOL, a list is L, a map is M); a field with no value (None) is left
+out. `entity` says what the item is (HOUSE, EXPENSE, INSTALLMENT, LINK, INVITE, TIMELINE, PROFILE).
+One house's costs are one query
 (begins_with EXP#<house id>#); every house's costs, another (begins_with EXP#). Installments (prestações) work the same way with INST#. The `owner` always
 comes from the login token, never from what the browser sends: that is what keeps each user's data apart.
 """
 from __future__ import annotations
 
-import json
 import time
 from typing import Any, Optional
 
@@ -21,7 +23,9 @@ from ..domain.models import Expense, House, Installment, PendingInvite, Profile,
 OWNER_PREFIX, HOUSE_PREFIX, EXPENSE_PREFIX, INSTALLMENT_PREFIX = "OWNER#", "HOUSE#", "EXP#", "INST#"
 LINK_PREFIX, PHONE_PREFIX, INVITE_PREFIX, TIMELINE_PREFIX = "LINK#", "PHONE#", "INVITE#", "TL#"
 PROFILE_KEY = "PROFILE"
-DATA_ATTRIBUTE = "data"
+KEYS = ("PK", "SK", "entity")    # the attributes that are not fields of the object
+ENTITIES = {HOUSE_PREFIX: "HOUSE", EXPENSE_PREFIX: "EXPENSE", INSTALLMENT_PREFIX: "INSTALLMENT",
+            LINK_PREFIX: "LINK", INVITE_PREFIX: "INVITE", TIMELINE_PREFIX: "TIMELINE", PROFILE_KEY: "PROFILE"}
 BATCH_SIZE = 25                 # the most BatchWriteItem takes in one call
 BATCH_ATTEMPTS = 8
 
@@ -34,14 +38,19 @@ class DynamoRepository:
     def _key(self, owner: str, sk: str, pk_prefix: str = OWNER_PREFIX) -> dict[str, Any]:
         return {"PK": {"S": f"{pk_prefix}{owner}"}, "SK": {"S": sk}}
 
+    def _item(self, owner: str, sk: str, obj: dict[str, Any], pk_prefix: str = OWNER_PREFIX) -> dict[str, Any]:
+        entity = next(name for prefix, name in ENTITIES.items() if sk.startswith(prefix))
+        fields = {name: to_attribute(value) for name, value in obj.items() if value is not None}
+        assert not set(fields) & set(KEYS), f"a field may not be called {KEYS}"
+        return {**self._key(owner, sk, pk_prefix), "entity": {"S": entity}, **fields}
+
     def _put(self, owner: str, sk: str, obj: dict[str, Any], pk_prefix: str = OWNER_PREFIX) -> None:
-        self.client.put_item(TableName=self.table, Item={
-            **self._key(owner, sk, pk_prefix), DATA_ATTRIBUTE: {"S": json.dumps(obj, ensure_ascii=False)}})
+        self.client.put_item(TableName=self.table, Item=self._item(owner, sk, obj, pk_prefix))
 
     def _read(self, owner: str, sk: str, pk_prefix: str = OWNER_PREFIX) -> Optional[dict[str, Any]]:
         item = self.client.get_item(TableName=self.table, Key=self._key(owner, sk, pk_prefix),
                                     ConsistentRead=True).get("Item")
-        return json.loads(item[DATA_ATTRIBUTE]["S"]) if item else None
+        return from_item(item) if item else None
 
     def _delete(self, owner: str, sk: str, pk_prefix: str = OWNER_PREFIX) -> None:
         self.client.delete_item(TableName=self.table, Key=self._key(owner, sk, pk_prefix))
@@ -67,7 +76,7 @@ class DynamoRepository:
             if start_key:
                 request["ExclusiveStartKey"] = start_key
             response = self.client.query(**request)
-            items += [json.loads(i[DATA_ATTRIBUTE]["S"]) for i in response.get("Items", [])]
+            items += [from_item(i) for i in response.get("Items", [])]
             start_key = response.get("LastEvaluatedKey")
             if not start_key:
                 return items
@@ -111,9 +120,8 @@ class DynamoRepository:
         return Installment.from_dict(data) if data else None
 
     def save_installments(self, owner: str, installments: list[Installment]) -> None:
-        self._batch([{"PutRequest": {"Item": {
-            **self._key(owner, f"{INSTALLMENT_PREFIX}{i.house_id}#{i.id}"),
-            DATA_ATTRIBUTE: {"S": json.dumps(i.to_dict(), ensure_ascii=False)}}}} for i in installments])
+        self._batch([{"PutRequest": {"Item": self._item(owner, f"{INSTALLMENT_PREFIX}{i.house_id}#{i.id}", i.to_dict())}}
+                     for i in installments])
 
     def delete_installments(self, owner: str, house_id: str, ids: list[str]) -> None:
         self._batch([{"DeleteRequest": {"Key": self._key(owner, f"{INSTALLMENT_PREFIX}{house_id}#{id}")}}
@@ -167,3 +175,42 @@ class DynamoRepository:
 
     def save_profile(self, user: str, profile: Profile) -> None:
         self._put(user, PROFILE_KEY, profile.to_dict())
+
+
+# ------------------------------------------------------------------ DynamoDB's typed values
+def to_attribute(value: Any) -> dict[str, Any]:
+    """A Python value as a DynamoDB attribute value. Money is a whole number of cents (never a float)."""
+    if isinstance(value, bool):                    # before int: a bool is an int in Python
+        return {"BOOL": value}
+    if isinstance(value, (int, float)):
+        return {"N": repr(value)}
+    if isinstance(value, str):
+        return {"S": value}
+    if isinstance(value, (list, tuple)):
+        return {"L": [to_attribute(v) for v in value]}
+    if isinstance(value, dict):
+        return {"M": {str(k): to_attribute(v) for k, v in value.items() if v is not None}}
+    if value is None:
+        return {"NULL": True}
+    raise TypeError(f"cannot store {type(value).__name__} in DynamoDB: {value!r}")
+
+
+def from_attribute(attribute: dict[str, Any]) -> Any:
+    (kind, value), = attribute.items()
+    if kind == "S":
+        return value
+    if kind == "N":
+        number = float(value)
+        return int(number) if number.is_integer() and "." not in value and "e" not in value.lower() else number
+    if kind in ("BOOL", "NULL"):
+        return value if kind == "BOOL" else None
+    if kind == "L":
+        return [from_attribute(v) for v in value]
+    if kind == "M":
+        return {k: from_attribute(v) for k, v in value.items()}
+    raise TypeError(f"unexpected DynamoDB type {kind}")
+
+
+def from_item(item: dict[str, Any]) -> dict[str, Any]:
+    """An item back as the object's fields (without PK, SK and entity)."""
+    return {name: from_attribute(value) for name, value in item.items() if name not in KEYS}
